@@ -1,0 +1,78 @@
+name: Terraform Validate
+
+on:
+  pull_request:
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform-validate.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'terraform/**'
+
+jobs:
+  validate:
+    name: Terraform Validate
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.0
+
+      - name: Terraform Init (for validation)
+        run: |
+          cd terraform
+          terraform init -backend=false
+        env:
+          TF_INPUT: false
+
+      - name: Terraform Validate
+        run: |
+          cd terraform
+          terraform validate
+        env:
+          TF_INPUT: false
+
+      - name: Validate modules
+        run: |
+          for module_dir in terraform/modules/*/; do
+            if [ -f "$module_dir/main.tf" ]; then
+              echo "Validating module: $module_dir"
+              cd "$module_dir"
+              terraform init -backend=false
+              terraform validate
+              cd - > /dev/null
+            fi
+          done
+        env:
+          TF_INPUT: false
+
+      - name: Comment on PR if validation passed
+        if: success() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '✅ Terraform validation passed for all modules.'
+            })
+
+      - name: Comment on PR if validation failed
+        if: failure() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '❌ Terraform validation failed. Please check the logs for details.'
+            })

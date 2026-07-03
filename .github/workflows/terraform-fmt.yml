@@ -1,0 +1,52 @@
+name: Terraform Format Check
+
+on:
+  pull_request:
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform-fmt.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'terraform/**'
+
+jobs:
+  fmt:
+    name: Terraform Format
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.0
+
+      - name: Terraform Format Check
+        run: |
+          cd terraform
+          terraform fmt -check -recursive
+        continue-on-error: false
+
+      - name: Comment on PR if formatting failed
+        if: failure() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '❌ Terraform formatting check failed. Please run `terraform fmt -recursive` in the terraform directory and commit the changes.'
+            })
+
+      - name: Run Terraform Format (for reference)
+        if: failure()
+        run: |
+          cd terraform
+          terraform fmt -recursive
+          echo "Run the following to fix formatting:"
+          echo "terraform fmt -recursive"

@@ -1,0 +1,164 @@
+name: Push to Artifact Registry
+
+on:
+  workflow_run:
+    workflows:
+      - Build Frontend
+      - Build Backend
+    types:
+      - completed
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      service:
+        description: 'Service to push (backend/frontend/both)'
+        required: true
+        default: 'both'
+      image_tag:
+        description: 'Image tag to push'
+        required: true
+        default: 'latest'
+
+jobs:
+  push:
+    name: Push Images to Artifact Registry
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_ARTIFACT_REGISTRY_SA_KEY }}
+
+      - name: Setup Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: |
+          gcloud auth configure-docker ${{ secrets.GCP_REGION }}-docker.pkg.dev
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Determine Services to Push
+        id: services
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            SERVICE="${{ github.event.inputs.service }}"
+          else
+            SERVICE="both"
+          fi
+          echo "service=$SERVICE" >> $GITHUB_OUTPUT
+
+      - name: Build and Push Backend Image
+        if: steps.services.outputs.service == 'backend' || steps.services.outputs.service == 'both'
+        uses: docker/build-push-action@v5
+        with:
+          context: ./apps/backend
+          push: true
+          tags: |
+            ${{ secrets.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ secrets.GCP_ARTIFACT_REGISTRY_REPO }}/backend:${{ github.event.inputs.image_tag || github.sha }}
+            ${{ secrets.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ secrets.GCP_ARTIFACT_REGISTRY_REPO }}/backend:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and Push Frontend Image
+        if: steps.services.outputs.service == 'frontend' || steps.services.outputs.service == 'both'
+        uses: docker/build-push-action@v5
+        with:
+          context: ./apps/frontend
+          push: true
+          tags: |
+            ${{ secrets.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ secrets.GCP_ARTIFACT_REGISTRY_REPO }}/frontend:${{ github.event.inputs.image_tag || github.sha }}
+            ${{ secrets.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ secrets.GCP_ARTIFACT_REGISTRY_REPO }}/frontend:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify Images in Registry
+        run: |
+          REGISTRY="${{ secrets.GCP_REGION }}-docker.pkg.dev"
+          PROJECT="${{ secrets.GCP_PROJECT_ID }}"
+          REPO="${{ secrets.GCP_ARTIFACT_REGISTRY_REPO }}"
+          TAG="${{ github.event.inputs.image_tag || github.sha }}"
+          
+          echo "Verifying pushed images..."
+          
+          if [[ "${{ steps.services.outputs.service }}" == "backend" || "${{ steps.services.outputs.service }}" == "both" ]]; then
+            echo "Checking backend image..."
+            gcloud artifacts docker images describe "${REGISTRY}/${PROJECT}/${REPO}/backend:${TAG}" \
+              --project=${{ secrets.GCP_PROJECT_ID }} \
+              --location=${{ secrets.GCP_REGION }} && echo "✅ Backend image verified"
+          fi
+          
+          if [[ "${{ steps.services.outputs.service }}" == "frontend" || "${{ steps.services.outputs.service }}" == "both" ]]; then
+            echo "Checking frontend image..."
+            gcloud artifacts docker images describe "${REGISTRY}/${PROJECT}/${REPO}/frontend:${TAG}" \
+              --project=${{ secrets.GCP_PROJECT_ID }} \
+              --location=${{ secrets.GCP_REGION }} && echo "✅ Frontend image verified"
+          fi
+
+      - name: List All Images in Repository
+        run: |
+          echo "Images in Artifact Registry:"
+          gcloud artifacts docker images list \
+            ${{ secrets.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ secrets.GCP_ARTIFACT_REGISTRY_REPO }} \
+            --project=${{ secrets.GCP_PROJECT_ID }} \
+            --location=${{ secrets.GCP_REGION }}
+
+      - name: Push Summary
+        run: |
+          echo "## Artifact Registry Push Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Registry Location:** \`${{ secrets.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ secrets.GCP_ARTIFACT_REGISTRY_REPO }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Images Pushed:**" >> $GITHUB_STEP_SUMMARY
+          
+          if [[ "${{ steps.services.outputs.service }}" == "backend" || "${{ steps.services.outputs.service }}" == "both" ]]; then
+            echo "- \`backend:${{ github.event.inputs.image_tag || github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+            echo "- \`backend:latest\`" >> $GITHUB_STEP_SUMMARY
+          fi
+          
+          if [[ "${{ steps.services.outputs.service }}" == "frontend" || "${{ steps.services.outputs.service }}" == "both" ]]; then
+            echo "- \`frontend:${{ github.event.inputs.image_tag || github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+            echo "- \`frontend:latest\`" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Create Release Tag
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          
+          TAG="release/${{ github.event.inputs.image_tag }}"
+          git tag -a "$TAG" -m "Release: ${{ github.event.inputs.image_tag }}" || true
+          git push origin "$TAG" || true
+        continue-on-error: true
+
+      - name: Notify Push Success
+        if: success()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            let message = '✅ Images pushed to Artifact Registry\n\n';
+            message += 'Repository: `${{ secrets.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ secrets.GCP_ARTIFACT_REGISTRY_REPO }}`\n\n';
+            
+            if ('${{ steps.services.outputs.service }}' === 'backend' || '${{ steps.services.outputs.service }}' === 'both') {
+              message += '- backend:${{ github.event.inputs.image_tag || github.sha }}\n';
+            }
+            if ('${{ steps.services.outputs.service }}' === 'frontend' || '${{ steps.services.outputs.service }}' === 'both') {
+              message += '- frontend:${{ github.event.inputs.image_tag || github.sha }}\n';
+            }
+            
+            github.rest.repos.createCommitComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              commit_sha: context.sha,
+              body: message
+            });

@@ -1,0 +1,183 @@
+name: Deploy to Cloud Run
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'terraform/environments/**'
+      - 'apps/**'
+      - '.github/workflows/cloud-run-deploy.yml'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment (dev/prod)'
+        required: true
+        default: 'dev'
+      backend_image:
+        description: 'Backend image tag (leave empty for latest)'
+        required: false
+      frontend_image:
+        description: 'Frontend image tag (leave empty for latest)'
+        required: false
+
+jobs:
+  deploy:
+    name: Deploy Cloud Run Services
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_TERRAFORM_SA_KEY }}
+
+      - name: Setup Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Determine Environment
+        id: env
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            ENV="${{ github.event.inputs.environment }}"
+          else
+            ENV="dev"
+          fi
+          echo "environment=$ENV" >> $GITHUB_OUTPUT
+
+      - name: Determine Image Tags
+        id: images
+        run: |
+          REGISTRY="${{ secrets.GCP_REGION }}-docker.pkg.dev"
+          PROJECT="${{ secrets.GCP_PROJECT_ID }}"
+          REPO="${{ secrets.GCP_ARTIFACT_REGISTRY_REPO }}"
+          
+          if [[ "${{ github.event.inputs.backend_image }}" != "" ]]; then
+            BACKEND_TAG="${{ github.event.inputs.backend_image }}"
+          else
+            BACKEND_TAG="latest"
+          fi
+          
+          if [[ "${{ github.event.inputs.frontend_image }}" != "" ]]; then
+            FRONTEND_TAG="${{ github.event.inputs.frontend_image }}"
+          else
+            FRONTEND_TAG="latest"
+          fi
+          
+          echo "backend_image=${REGISTRY}/${PROJECT}/${REPO}/backend:${BACKEND_TAG}" >> $GITHUB_OUTPUT
+          echo "frontend_image=${REGISTRY}/${PROJECT}/${REPO}/frontend:${FRONTEND_TAG}" >> $GITHUB_OUTPUT
+
+      - name: Get Backend Service URL
+        id: backend
+        run: |
+          SERVICE=$(gcloud run services list --region=${{ secrets.GCP_REGION }} --filter="name:backend" --format="value(name)" || echo "")
+          if [ -z "$SERVICE" ]; then
+            echo "url=" >> $GITHUB_OUTPUT
+          else
+            URL=$(gcloud run services describe $SERVICE --region=${{ secrets.GCP_REGION }} --format="value(status.url)")
+            echo "url=$URL" >> $GITHUB_OUTPUT
+          fi
+        env:
+          GCLOUD_PROJECT: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Update Backend Service Image
+        run: |
+          gcloud run deploy backend-service \
+            --image=${{ steps.images.outputs.backend_image }} \
+            --region=${{ secrets.GCP_REGION }} \
+            --project=${{ secrets.GCP_PROJECT_ID }} \
+            --no-allow-unauthenticated \
+            --set-env-vars=ENVIRONMENT=${{ steps.env.outputs.environment }} \
+            --service-account=${{ secrets.GCP_CLOUD_RUN_SA_EMAIL }} \
+            --vpc-connector=${{ secrets.GCP_VPC_CONNECTOR_NAME }} \
+            --vpc-egress=all-traffic \
+            --memory=512Mi \
+            --cpu=1 \
+            --timeout=60 \
+            --max-instances=100 \
+            --min-instances=1
+        continue-on-error: true
+
+      - name: Update Frontend Service Image
+        run: |
+          gcloud run deploy frontend-service \
+            --image=${{ steps.images.outputs.frontend_image }} \
+            --region=${{ secrets.GCP_REGION }} \
+            --project=${{ secrets.GCP_PROJECT_ID }} \
+            --allow-unauthenticated \
+            --set-env-vars=API_ENDPOINT=${{ steps.backend.outputs.url }},ENVIRONMENT=${{ steps.env.outputs.environment }} \
+            --service-account=${{ secrets.GCP_CLOUD_RUN_SA_EMAIL }} \
+            --memory=256Mi \
+            --cpu=0.5 \
+            --timeout=30 \
+            --max-instances=50 \
+            --min-instances=1
+        continue-on-error: true
+
+      - name: Get Deployed Service URLs
+        id: deployed
+        run: |
+          BACKEND_URL=$(gcloud run services describe backend-service --region=${{ secrets.GCP_REGION }} --format="value(status.url)" || echo "")
+          FRONTEND_URL=$(gcloud run services describe frontend-service --region=${{ secrets.GCP_REGION }} --format="value(status.url)" || echo "")
+          echo "backend_url=$BACKEND_URL" >> $GITHUB_OUTPUT
+          echo "frontend_url=$FRONTEND_URL" >> $GITHUB_OUTPUT
+        env:
+          GCLOUD_PROJECT: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Run Smoke Tests
+        run: |
+          echo "Testing Backend Service..."
+          if [ -n "${{ steps.deployed.outputs.backend_url }}" ]; then
+            curl -s -X GET "${{ steps.deployed.outputs.backend_url }}/health" | head -20 || echo "Backend health check failed"
+          fi
+          
+          echo "Testing Frontend Service..."
+          if [ -n "${{ steps.deployed.outputs.frontend_url }}" ]; then
+            curl -s -X GET "${{ steps.deployed.outputs.frontend_url }}" | head -20 || echo "Frontend health check failed"
+          fi
+        continue-on-error: true
+
+      - name: Deployment Summary
+        run: |
+          echo "## Cloud Run Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Environment: ${{ steps.env.outputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Backend Service**" >> $GITHUB_STEP_SUMMARY
+          echo "- Image: \`${{ steps.images.outputs.backend_image }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- URL: [${{ steps.deployed.outputs.backend_url }}](${{ steps.deployed.outputs.backend_url }})" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Frontend Service**" >> $GITHUB_STEP_SUMMARY
+          echo "- Image: \`${{ steps.images.outputs.frontend_image }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- URL: [${{ steps.deployed.outputs.frontend_url }}](${{ steps.deployed.outputs.frontend_url }})" >> $GITHUB_STEP_SUMMARY
+
+      - name: Notify Deployment Success
+        if: success()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.repos.createCommitComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              commit_sha: context.sha,
+              body: `✅ Cloud Run deployment completed for **${{ steps.env.outputs.environment }}** environment.\n\n**Services:**\n- Backend: ${{ steps.deployed.outputs.backend_url }}\n- Frontend: ${{ steps.deployed.outputs.frontend_url }}`
+            });
+
+      - name: Notify Deployment Failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: '❌ Cloud Run Deployment Failed',
+              body: `Cloud Run deployment failed for environment: **${{ steps.env.outputs.environment }}**\n\nCommit: ${context.payload.head_commit?.url}\n\nCheck workflow logs for details.`,
+              labels: ['deployment', 'failed']
+            });

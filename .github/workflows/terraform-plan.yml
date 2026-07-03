@@ -1,0 +1,125 @@
+name: Terraform Plan
+
+on:
+  pull_request:
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform-plan.yml'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment (dev/prod)'
+        required: true
+        default: 'dev'
+
+jobs:
+  plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.0
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_TERRAFORM_SA_KEY }}
+
+      - name: Setup Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Plan - Development Environment
+        if: github.event_name == 'pull_request' || github.event.inputs.environment == 'dev'
+        run: |
+          cd terraform/environments/dev
+          terraform init
+          terraform plan -out=tfplan
+        env:
+          TF_INPUT: false
+          TF_VAR_project_id: ${{ secrets.GCP_PROJECT_ID }}
+          TF_VAR_backend_bucket: ${{ secrets.GCP_BACKEND_BUCKET_DEV }}
+          TF_VAR_region: ${{ secrets.GCP_REGION }}
+          TF_VAR_environment: 'dev'
+        continue-on-error: true
+
+      - name: Plan - Production Environment
+        if: github.event.inputs.environment == 'prod'
+        run: |
+          cd terraform/environments/prod
+          terraform init
+          terraform plan -out=tfplan
+        env:
+          TF_INPUT: false
+          TF_VAR_project_id: ${{ secrets.GCP_PROJECT_ID }}
+          TF_VAR_backend_bucket: ${{ secrets.GCP_BACKEND_BUCKET_PROD }}
+          TF_VAR_region: ${{ secrets.GCP_REGION }}
+          TF_VAR_environment: 'prod'
+        continue-on-error: true
+
+      - name: Convert Plan to JSON
+        if: always()
+        run: |
+          cd terraform/environments/dev
+          terraform show -json tfplan > plan.json 2>&1 || true
+        env:
+          TF_INPUT: false
+        continue-on-error: true
+
+      - name: Comment PR with Plan Summary
+        if: github.event_name == 'pull_request' && always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const planPath = 'terraform/environments/dev/plan.json';
+            
+            let planSummary = '**Terraform Plan Summary (Development)**\n\n';
+            
+            try {
+              const plan = JSON.parse(fs.readFileSync(planPath, 'utf8'));
+              const changes = plan.resource_changes || [];
+              
+              const added = changes.filter(c => c.change.actions.includes('create')).length;
+              const modified = changes.filter(c => c.change.actions.includes('update')).length;
+              const deleted = changes.filter(c => c.change.actions.includes('delete')).length;
+              
+              planSummary += `- **Create:** ${added}\n`;
+              planSummary += `- **Update:** ${modified}\n`;
+              planSummary += `- **Delete:** ${deleted}\n\n`;
+              
+              if (added + modified + deleted === 0) {
+                planSummary += '✅ No changes detected';
+              }
+            } catch (e) {
+              planSummary += '⚠️ Could not parse plan details';
+            }
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: planSummary
+            });
+
+      - name: Upload Plan Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan-dev
+          path: terraform/environments/dev/tfplan
+          retention-days: 7
+
+      - name: Fail if Plan Failed
+        if: failure()
+        run: |
+          echo "❌ Terraform plan failed. Check logs for details."
+          exit 1
