@@ -57,3 +57,23 @@ dist/
 # Misc
 .envrc
 .direnv
+
+# GCloud SDK
+google-cloud-cli-linux-x86_64.tar.gz
+google-cloud-sdk/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl
+
+# Logs
+*.log
+
+# Environment
+.env
+.env.*
+
+# VS Code
+.vscode/
